@@ -25,6 +25,10 @@
 
 #if defined(Q_OS_MACOS)
 #include <Carbon/Carbon.h>
+#include <QHostAddress>
+#include <QNetworkInterface>
+#include <QRandomGenerator>
+#include <QUdpSocket>
 #include <cstdlib>
 #endif
 
@@ -40,6 +44,7 @@ using namespace deskflow::gui;
 
 #if defined(Q_OS_MACOS)
 bool checkMacAssistiveDevices();
+void triggerLocalNetworkPermission();
 #endif
 
 const static auto kHeader = QStringLiteral("%1: %2\n").arg(kAppName, kDisplayVersion);
@@ -142,6 +147,11 @@ int main(int argc, char *argv[])
   if (!checkMacAssistiveDevices()) {
     return 1;
   }
+
+  // On macOS 26 (Tahoe) the Local Network prompt only fires when the responsible
+  // app itself performs a local-network operation. The core is a child process,
+  // so the gui triggers the op here to register the app and show the prompt.
+  triggerLocalNetworkPermission();
 #endif
 
   // --no-reset
@@ -175,5 +185,46 @@ bool checkMacAssistiveDevices()
   bool result = AXIsProcessTrustedWithOptions(options);
   CFRelease(options);
   return result;
+}
+
+// Best-effort trigger for the macOS Local Network privacy alert (Apple TN3179).
+// Connecting (not sending on) a UDP socket to a link-local address makes the
+// system attribute a local-network operation to this app, which registers it in
+// System Settings > Privacy & Security > Local Network and shows the prompt.
+// No traffic is actually sent. Errors are ignored on purpose.
+void triggerLocalNetworkPermission()
+{
+  for (const auto &iface : QNetworkInterface::allInterfaces()) {
+    // Skip interfaces that can't reach a local network: ones that are down,
+    // loopback, or point-to-point (e.g. VPN tunnels).
+    const auto flags = iface.flags();
+    if (!flags.testFlag(QNetworkInterface::IsUp) || !flags.testFlag(QNetworkInterface::IsRunning) ||
+        flags.testFlag(QNetworkInterface::IsLoopBack) || flags.testFlag(QNetworkInterface::IsPointToPoint)) {
+      continue;
+    }
+
+    for (const auto &entry : iface.addressEntries()) {
+      const QHostAddress ip = entry.ip();
+      // Keep only IPv6 "link-local" addresses (fe80::)
+      if (ip.protocol() != QHostAddress::IPv6Protocol || !ip.isLinkLocal()) {
+        continue;
+      }
+
+      // Replace the last 8 bytes (the host part) with random values so we point
+      // at a made-up address, not a real device on the user's network.
+      Q_IPV6ADDR raw = ip.toIPv6Address();
+      for (int i = 8; i < 16; ++i) {
+        raw[i] = static_cast<quint8>(QRandomGenerator::global()->bounded(256));
+      }
+      QHostAddress target(raw);
+      target.setScopeId(ip.scopeId());
+
+      // "Connecting" a UDP socket to that local address is what makes macOS treat
+      // this as a local-network access attempt and show the permission prompt
+      QUdpSocket socket;
+      socket.connectToHost(target, 9); // port 9 = "discard"
+      socket.close();
+    }
+  }
 }
 #endif
